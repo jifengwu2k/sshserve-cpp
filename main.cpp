@@ -12,6 +12,7 @@
 #include <concepts>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
@@ -23,6 +24,7 @@
 #include <ranges>
 #include <set>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -36,6 +38,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pwd.h>
 #include <sys/ioctl.h>
@@ -118,6 +121,16 @@ void set_close_on_exec(const FileDescriptor& descriptor) {
     }
 }
 
+// Forwarded connections carry latency-sensitive request/response traffic, so
+// disable Nagle's algorithm as OpenSSH does. Delayed segments otherwise stall
+// the relay and can cut throughput on interactive protocols.
+void set_no_delay(int descriptor) {
+    const int enabled = 1;
+    if (setsockopt(descriptor, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) < 0) {
+        throw_system_error("disable Nagle algorithm", errno);
+    }
+}
+
 using AddressList = std::unique_ptr<addrinfo, decltype(&freeaddrinfo)>;
 
 AddressList resolve_tcp(const std::string& host, int port, int family = AF_UNSPEC) {
@@ -172,6 +185,7 @@ FileDescriptor accept_tcp(const FileDescriptor& listener) {
     }
     set_close_on_exec(connection);
     set_nonblocking(connection);
+    set_no_delay(connection.get());
     return connection;
 }
 
@@ -251,6 +265,7 @@ private:
             }
             set_close_on_exec(candidate);
             set_nonblocking(candidate);
+            set_no_delay(candidate.get());
             const int result = connect(candidate.get(), address->ai_addr, address->ai_addrlen);
             if (result == 0 || errno == EINPROGRESS || errno == EINTR) {
                 socket_ = std::move(candidate);
@@ -1322,11 +1337,65 @@ public:
     std::optional<std::string> username;
     std::optional<std::string> password;
     std::string shell;
+    std::filesystem::path authorized_keys_path;
 };
+
+// Canonical base64 encoding of a public key's wire format, matching the form
+// stored in an OpenSSH authorized_keys file.
+std::string export_public_key_base64(const ssh_key key) {
+    char* encoded = nullptr;
+    if (ssh_pki_export_pubkey_base64(key, &encoded) != SSH_OK || encoded == nullptr) {
+        return {};
+    }
+    std::string result(encoded);
+    ssh_string_free_char(encoded);
+    return result;
+}
+
+// Parse OpenSSH authorized_keys entries, keeping the base64 public-key blob of
+// each line. Blank lines, comments, and the optional leading options field are
+// ignored.
+std::vector<std::string> read_authorized_keys(const std::filesystem::path& path) {
+    std::ifstream input(path);
+    if (!input) {
+        throw std::runtime_error("could not read authorized keys " + path.string());
+    }
+    std::vector<std::string> keys;
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (const auto comment = line.find('#'); comment != std::string::npos) {
+            line.erase(comment);
+        }
+        std::istringstream fields(line);
+        std::string field;
+        while (fields >> field) {
+            if (ssh_key_type_from_name(field.c_str()) == SSH_KEYTYPE_UNKNOWN) {
+                continue;
+            }
+            std::string encoded;
+            if (fields >> encoded) {
+                keys.push_back(std::move(encoded));
+            }
+            break;
+        }
+    }
+    return keys;
+}
+
+bool key_is_authorized(const std::vector<std::string>& authorized_keys, const ssh_key key) {
+    if (key == nullptr) {
+        return false;
+    }
+    const std::string encoded = export_public_key_base64(key);
+    return !encoded.empty() && std::ranges::find(authorized_keys, encoded) != authorized_keys.end();
+}
 
 class RemoteSettings {
 public:
-    explicit RemoteSettings() : port(22) {}
+    explicit RemoteSettings() : port(22), ciphers() {}
     ~RemoteSettings() = default;
     RemoteSettings(const RemoteSettings&) = delete;
     RemoteSettings& operator=(const RemoteSettings&) = delete;
@@ -1340,6 +1409,7 @@ public:
     std::optional<std::string> password;
     std::optional<std::string> ed25519_key;
     std::optional<std::string> rsa_key;
+    std::string ciphers;
 };
 
 using SessionHandle = std::unique_ptr<ssh_session_struct, decltype(&ssh_free)>;
@@ -1904,20 +1974,31 @@ public:
                                      (user != nullptr && password != nullptr &&
                                       *settings.username == user && *settings.password == password));
         };
-        auth_.auth_pubkey_function = [](ssh_session, const char*, ssh_key, char signature, void* data) {
+        auth_.auth_pubkey_function = [](ssh_session, const char* user, ssh_key pubkey, char signature, void* data) {
             auto& self = *static_cast<Connection*>(data);
-            if (self.settings_.requires_password()) {
+            const auto& settings = self.settings_;
+            if (pubkey == nullptr ||
+                (settings.requires_password() && (user == nullptr || *settings.username != user))) {
                 return static_cast<int>(SSH_AUTH_DENIED);
             }
+            const bool open_server = !settings.requires_password();
+            const bool allowed = open_server || key_is_authorized(self.authorized_keys(), pubkey);
             if (signature == SSH_PUBLICKEY_STATE_NONE) {
-                return static_cast<int>(SSH_AUTH_SUCCESS);
+                // Unsigned probe: tell the client whether to bother signing.
+                return allowed ? static_cast<int>(SSH_AUTH_SUCCESS)
+                               : static_cast<int>(SSH_AUTH_DENIED);
             }
-            return self.authenticate(signature == SSH_PUBLICKEY_STATE_VALID);
+            if (signature == SSH_PUBLICKEY_STATE_VALID) {
+                return self.authenticate(allowed);
+            }
+            return static_cast<int>(SSH_AUTH_DENIED);
         };
         ssh_callbacks_init(&auth_);
         check_ssh(ssh_set_server_callbacks(session_.get(), &auth_), session_.get(), "set server callbacks");
-        ssh_set_auth_methods(session_.get(), settings.requires_password() ? SSH_AUTH_METHOD_PASSWORD
-                              : SSH_AUTH_METHOD_NONE | SSH_AUTH_METHOD_PASSWORD | SSH_AUTH_METHOD_PUBLICKEY);
+        ssh_set_auth_methods(session_.get(),
+                              settings.requires_password()
+                                  ? SSH_AUTH_METHOD_PASSWORD | SSH_AUTH_METHOD_PUBLICKEY
+                                  : SSH_AUTH_METHOD_NONE | SSH_AUTH_METHOD_PASSWORD | SSH_AUTH_METHOD_PUBLICKEY);
         ssh_set_message_callback(session_.get(), [](ssh_session, ssh_message message, void* data) {
             return static_cast<Connection*>(data)->handle_message(message);
         }, this);
@@ -2045,6 +2126,24 @@ private:
 
     void reap_stopped_processes() {
         stopping_processes_.remove_if([](StoppingProcess& process) { return process.exited(); });
+    }
+
+    // Reload the authorized keys once per connection so keys installed while the
+    // server is running (for example by ssh-copy-id) take effect immediately.
+    const std::vector<std::string>& authorized_keys() {
+        if (!authorized_keys_) {
+            std::vector<std::string> keys;
+            const auto& path = settings_.authorized_keys_path;
+            if (!path.empty() && std::filesystem::exists(path)) {
+                try {
+                    keys = read_authorized_keys(path);
+                } catch (const std::exception& error) {
+                    std::cerr << "[auth] " << error.what() << '\n';
+                }
+            }
+            authorized_keys_ = std::move(keys);
+        }
+        return *authorized_keys_;
     }
 
     int authenticate(bool accepted) {
@@ -2176,6 +2275,7 @@ private:
     std::map<ForwardAddress, ReverseListener> reverse_listeners_;
     unsigned long next_forward_id_;
     bool authenticated_;
+    std::optional<std::vector<std::string>> authorized_keys_;
 };
 
 // Outbound forwarding
@@ -2201,11 +2301,12 @@ void authenticate_remote(ssh_session session, const RemoteSettings& settings) {
     }
 }
 
-void set_tunnel_keepalive(int descriptor) {
+void configure_tunnel_transport(int descriptor) {
     const int enabled = 1;
     if (setsockopt(descriptor, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)) < 0) {
         throw_system_error("enable TCP keepalive", errno);
     }
+    set_no_delay(descriptor);
 }
 
 class OutboundTunnel {
@@ -2289,9 +2390,15 @@ private:
                   "disable user known-hosts lookup");
         check_ssh(ssh_options_set(session, SSH_OPTIONS_GLOBAL_KNOWNHOSTS, "/dev/null"), session,
                   "disable system known-hosts lookup");
+        if (!settings.ciphers.empty()) {
+            check_ssh(ssh_options_set(session, SSH_OPTIONS_CIPHERS_C_S, settings.ciphers.c_str()), session,
+                      "set remote cipher list");
+            check_ssh(ssh_options_set(session, SSH_OPTIONS_CIPHERS_S_C, settings.ciphers.c_str()), session,
+                      "set remote cipher list");
+        }
         check_ssh(ssh_connect(session), session, "connect to remote SSH server");
         authenticate_remote(session, settings);
-        set_tunnel_keepalive(ssh_get_fd(session));
+        configure_tunnel_transport(ssh_get_fd(session));
         int assigned_port = 0;
         check_ssh(ssh_channel_listen_forward(session, "", requested_port, &assigned_port), session,
                   "request remote forwarding");
@@ -2440,9 +2547,16 @@ private:
     std::set<pid_t> pids_;
 };
 
+// AES-GCM is substantially faster than libssh's ChaCha20-Poly1305 on CPUs with
+// AES instructions, and it is the cipher OpenSSH falls back to when ChaCha20 is
+// not offered. Omitting ChaCha20 here is what actually selects AES-GCM, because
+// the SSH client's preference order decides the negotiated cipher.
+constexpr const char* default_ciphers =
+    "aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr";
+
 class Options {
 public:
-    explicit Options() : concurrency(0), host("0.0.0.0"), port(2222) {}
+    explicit Options() : concurrency(0), host("0.0.0.0"), port(2222), ciphers(default_ciphers) {}
     ~Options() = default;
     Options(const Options&) = delete;
     Options& operator=(const Options&) = delete;
@@ -2454,17 +2568,23 @@ public:
     off_t concurrency;
     std::string host;
     int port;
+    std::string ciphers;
     std::optional<std::string> ed25519_key;
     std::optional<std::string> rsa_key;
     std::optional<std::string> passphrase;
+    std::optional<std::string> authorized_keys;
 };
 
 void configure_options(CLI::App& app, Options& options) {
-    app.add_option("--username", options.settings.username, "Login username when password auth is enabled");
-    app.add_option("--password", options.settings.password, "Require password auth when paired with --username");
+    app.add_option("--username", options.settings.username, "Login username when authentication is enabled");
+    app.add_option("--password", options.settings.password, "Login password when paired with --username");
+    app.add_option("--authorized-keys", options.authorized_keys,
+                   "Authorized keys file for public-key logins (default ~/.ssh/authorized_keys)");
     app.add_option("--host", options.host, "Local address to listen on")->capture_default_str();
     app.add_option("--port", options.port, "Local TCP port to listen on (0 allocates a port)")
         ->check(CLI::Range(0, 65535))->capture_default_str();
+    app.add_option("--ciphers", options.ciphers, "SSH cipher list for forwarding (order defines client preference)")
+        ->capture_default_str();
     app.add_option("--concurrency", options.concurrency, "Maximum active channels across clients (0 is unlimited)")
         ->check(CLI::NonNegativeNumber)->capture_default_str();
     app.add_option("--host-ed25519-key", options.ed25519_key, "Ed25519 private host key");
@@ -2500,9 +2620,10 @@ void configure_options(CLI::App& app, Options& options) {
             throw CLI::ValidationError("--remote-host", "requires --remote-password, --remote-ed25519-key, or --remote-rsa-key");
         }
     });
-    app.footer("Supply both --username and --password to require authentication. Host key discovery checks "
-               "~/.ssh/id_ed25519 and ~/.ssh/id_rsa in that order. For --remote-host, supply at least one of "
-               "--remote-password, --remote-ed25519-key, or --remote-rsa-key.");
+    app.footer("Supply both --username and --password to require authentication; logins then accept either that "
+               "password or a public key listed in --authorized-keys (default ~/.ssh/authorized_keys). Host key "
+               "discovery checks ~/.ssh/id_ed25519 and ~/.ssh/id_rsa in that order. For --remote-host, supply at "
+               "least one of --remote-password, --remote-ed25519-key, or --remote-rsa-key.");
 }
 
 std::filesystem::path home_directory() {
@@ -2535,7 +2656,7 @@ std::pair<std::string, ssh_keytypes_e> select_host_key(const Options& options) {
 }
 
 BindHandle configure_host_key(const std::string& key_path, ssh_keytypes_e key_type,
-                              const std::optional<std::string>& passphrase) {
+                              const std::optional<std::string>& passphrase, const std::string& ciphers) {
     BindHandle bind(ssh_bind_new(), ssh_bind_free);
     if (!bind) {
         throw std::runtime_error("allocate SSH host configuration");
@@ -2554,6 +2675,11 @@ BindHandle configure_host_key(const std::string& key_path, ssh_keytypes_e key_ty
         throw std::runtime_error("configure host key " + key_path + ": " + ssh_get_error(bind.get()));
     }
     key.release(); // libssh takes ownership when the option succeeds.
+    if (!ciphers.empty() &&
+        (ssh_bind_options_set(bind.get(), SSH_BIND_OPTIONS_CIPHERS_C_S, ciphers.c_str()) != SSH_OK ||
+         ssh_bind_options_set(bind.get(), SSH_BIND_OPTIONS_CIPHERS_S_C, ciphers.c_str()) != SSH_OK)) {
+        throw std::runtime_error("configure SSH ciphers: " + std::string(ssh_get_error(bind.get())));
+    }
     return bind;
 }
 
@@ -2647,16 +2773,30 @@ int main(int argc, char** argv) try {
 
     const SshLibrary library;
     const auto [key_path, key_type] = select_host_key(options);
-    const auto host_keys = configure_host_key(key_path, key_type, options.passphrase);
+    const auto host_keys = configure_host_key(key_path, key_type, options.passphrase, options.ciphers);
     const char* shell = std::getenv("SHELL");
     options.settings.shell = shell != nullptr ? shell : "/bin/sh";
+    options.remote.ciphers = options.ciphers;
+
+    const auto authorized_keys_path = options.authorized_keys
+        ? std::filesystem::path(*options.authorized_keys)
+        : home_directory() / ".ssh" / "authorized_keys";
+    if (options.authorized_keys && !std::filesystem::exists(authorized_keys_path)) {
+        throw std::runtime_error("authorized keys file not found: " + authorized_keys_path.string());
+    }
+    options.settings.authorized_keys_path = authorized_keys_path;
+    const std::size_t authorized_key_count =
+        std::filesystem::exists(authorized_keys_path) ? read_authorized_keys(authorized_keys_path).size() : 0;
 
     setup_signals();
     auto listener = listen_tcp(options.host, options.port);
     const auto bound_address = socket_address(listener.get(), false);
     std::cerr << "Listening on " << options.host << ':' << bound_address.second << '\n';
     if (options.settings.requires_password()) {
-        std::cerr << "Login username: " << *options.settings.username << " (password auth required)\n";
+        std::cerr << "Login username: " << *options.settings.username
+                  << " (password or authorized key required)\n"
+                  << "Authorized keys: " << authorized_keys_path.string() << " ("
+                  << authorized_key_count << " key" << (authorized_key_count == 1 ? "" : "s") << ")\n";
     } else {
         std::cerr << "Authentication: any credentials accepted\n";
     }

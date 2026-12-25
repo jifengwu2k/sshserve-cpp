@@ -69,8 +69,10 @@ ssh -N -R 9090:127.0.0.1:90 -p 2222 alice@127.0.0.1
 | `--host HOST` | Address to bind (default `0.0.0.0`). |
 | `--port PORT` | TCP port (default `2222`). Use `0` to allocate a port and print it. |
 | `--concurrency N` | Maximum active channels across all SSH clients (default `0`, unlimited). |
-| `--username USER` | SSH login name when password authentication is enabled. |
+| `--ciphers LIST` | SSH ciphers offered for clients and used on the outbound tunnel. Order sets the client-side preference. |
+| `--username USER` | SSH login name when authentication is enabled. |
 | `--password PASSWORD` | SSH password. Set both `--username` and `--password` to require authentication. |
+| `--authorized-keys PATH` | Public keys accepted for passwordless login (default `~/.ssh/authorized_keys`). |
 | `--host-ed25519-key PATH` | Ed25519 private host key. Takes precedence over the RSA option. |
 | `--host-rsa-key PATH` | RSA private host key. |
 | `--host-key-passphrase TEXT` | Passphrase for an encrypted host key. |
@@ -80,6 +82,17 @@ If neither host key option is supplied, `sshserve` looks for `~/.ssh/id_ed25519`
 and then `~/.ssh/id_rsa`. If either credential option is omitted, any client
 that can reach the listener gets the running user's shell, files, and TCP
 forwarding. Bind to `127.0.0.1` for local-only access.
+
+When `--username` and `--password` are both set, a client may authenticate with
+either that password or a public key listed in `~/.ssh/authorized_keys`
+(override with `--authorized-keys`). The file is reread for each new
+connection, so keys installed by `ssh-copy-id` enable passwordless logins
+immediately, without restarting the server:
+
+```bash
+ssh-copy-id -i ~/.ssh/id_ed25519.pub -p 2222 alice@127.0.0.1
+ssh -p 2222 alice@127.0.0.1   # no password prompt
+```
 
 Shells use `$SHELL` or `/bin/sh`. An exec request runs the shell with `-lc`.
 Interactive clients can request a PTY and resize it. SFTP starts in the server's
@@ -93,6 +106,12 @@ also uses a slot for its lifetime. When all slots are occupied, new channel
 requests are refused and new reverse TCP connections are closed. An outbound
 tunnel carries SSH traffic to the local server, where its channels count toward
 the same limit.
+
+Forwarding performance depends heavily on the negotiated cipher. `sshserve`
+defaults to AES-GCM/AES-CTR (`--ciphers`) and disables Nagle's algorithm on
+forwarded sockets, following OpenSSH. This is typically around twice as fast as
+libssh's ChaCha20-Poly1305 on CPUs with AES instructions; add
+`chacha20-poly1305@openssh.com` to `--ciphers` to allow it again.
 
 ### Publish the local server through a remote SSH host
 
